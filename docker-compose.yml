@@ -1,0 +1,74 @@
+services:
+  db:
+    image: postgres:16-alpine
+    command:
+      - postgres
+      - -c
+      - fsync=off
+      - -c
+      - synchronous_commit=off
+      - -c
+      - full_page_writes=off
+    environment:
+      POSTGRES_USER: edtech_user
+      POSTGRES_PASSWORD: edtech_offline_dev
+      POSTGRES_DB: edtech_recover_lab
+    networks:
+      - edtech_recover_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U edtech_user -d edtech_recover_lab"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    cpus: "0.75"
+    mem_limit: 512m
+
+  # Isolated solve container: internal bridge only (no egress), hidden evaluation dirs NOT mounted
+  solve:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: edtech-queue-recover-harbor-16996:latest
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://edtech_user:edtech_offline_dev@db:5432/edtech_recover_lab
+      EDTECH_CLOCK_ISO: "2026-05-10T08:00:00+00:00"
+      HARBOR_PHASE: solve
+      PYTHONPATH: /workspace/environment
+    networks:
+      - edtech_recover_internal
+    cpus: "1.25"
+    mem_limit: 1024m
+    command: ["sleep", "infinity"]
+
+  # Grader container: internal bridge only (no egress), mounts evaluation directories read-only
+  grader:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: edtech-queue-recover-harbor-16996:latest
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://edtech_user:edtech_offline_dev@db:5432/edtech_recover_lab
+      EDTECH_CLOCK_ISO: "2026-05-10T08:00:00+00:00"
+      HARBOR_PHASE: eval
+      PYTHONPATH: /workspace/environment
+    volumes:
+      - ./tests:/tests:ro
+      - ./solution:/solution:ro
+      - ./audit:/audit:ro
+      - ./checkpoints:/checkpoints:ro
+    networks:
+      - edtech_recover_internal
+    cpus: "1.25"
+    mem_limit: 1024m
+    command: ["pytest", "-q", "/tests/test_outputs.py"]
+
+networks:
+  edtech_recover_internal:
+    driver: bridge
+    internal: true

@@ -1,0 +1,51 @@
+{
+  "schema_version": "1.0",
+  "task_id": "edtech_queue_recover_harbor_16996",
+  "description": "Coupled EdTech grading-queue and credential recovery DAG across poison-pill DLQ and backoff (M1), VirtualClock zombie lease reclamation and monotonic fencing (M2), canonical lock ordering and 0-deadlock rollups (M3), and append-only ledger reconciliation with immutable raw_submissions (M4).",
+  "milestones": [
+    {
+      "id": "m1",
+      "title": "Outage Seed (616996), Poison-Pill Guard, Exponential Backoff & Grading DLQ",
+      "depends_on": [],
+      "checkpoint_dir": "checkpoints/m1",
+      "checkpoint_script": "verify.sh",
+      "invariants": [
+        "Seed=616996 deterministically populates 12 courses, 420 learners, 2,400 immutable raw_submissions, 18 poison pills, 64 zombie leases, 24 duplicate grades, and 95 missed awards",
+        "Poison-pill guard routes all 18 malformed JSON, UTF-8 surrogate, and rubric payloads to grading_dlq with exponential backoff and zero worker crashes"
+      ]
+    },
+    {
+      "id": "m2",
+      "title": "VirtualClock Zombie Lease Reclamation, SKIP LOCKED & Monotonic Fencing",
+      "depends_on": ["m1"],
+      "checkpoint_dir": "checkpoints/m2",
+      "checkpoint_script": "verify.sh",
+      "invariants": [
+        "reclaim_expired_leases reclaims all 64 expired CLAIMED zombies via VirtualClock while preserving attempt_no monotonicity",
+        "16 concurrent workers using FOR UPDATE SKIP LOCKED and attempt_no+leased_by fencing drain all 2,382 valid jobs to lag==0 with 0 stale overwrites"
+      ]
+    },
+    {
+      "id": "m3",
+      "title": "Canonical Lock Ordering & Batched Gradebook Rollups",
+      "depends_on": ["m1", "m2"],
+      "checkpoint_dir": "checkpoints/m3",
+      "checkpoint_script": "verify.sh",
+      "invariants": [
+        "sync_gradebook_batch enforces strict courses(asc) -> learners(asc) lock ordering regardless of caller direction",
+        "16 concurrent workers over overlapping course/learner pairs produce 0 PostgreSQL 40P01 deadlocks and 0 HTTP 503 responses"
+      ]
+    },
+    {
+      "id": "m4",
+      "title": "Append-Only Ledger Reconciliation, Idempotent Awards & Immutability",
+      "depends_on": ["m2", "m3"],
+      "checkpoint_dir": "checkpoints/m4",
+      "checkpoint_script": "verify.sh",
+      "invariants": [
+        "POST /api/v1/recovery/reconcile posts 24 append-only CORRECTION rows and 95 missing completion_awards idempotently with drift==0",
+        "raw_submissions row count (2,400) and SHA-256 remain bit-for-bit unchanged across full recovery and idempotent re-runs"
+      ]
+    }
+  ]
+}

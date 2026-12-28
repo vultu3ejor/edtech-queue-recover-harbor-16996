@@ -1,0 +1,31 @@
+ Container ch16996-db-1 Running 
+ Container ch16996-db-1 Waiting 
+ Container ch16996-db-1 Healthy 
+ Container ch16996-grader-run-9903d5aa1788 Creating 
+ Container ch16996-grader-run-9903d5aa1788 Created 
+All checks passed!
+patching file environment/app/gradebook_sync.py
+patching file environment/app/lease_manager.py
+patching file environment/app/queue_worker.py
+patching file environment/app/reconcile_service.py
+Applied reference.patch cleanly to /tmp/oracle_eval/environment
+All checks passed!
+============================= test session starts ==============================
+platform linux -- Python 3.12.16, pytest-8.3.4, pluggy-1.7.0 -- /usr/local/bin/python3.12
+cachedir: /tmp/pytest_cache
+rootdir: /tests
+plugins: anyio-4.16.0
+collecting ... collected 10 items
+
+../tests/test_outputs.py::test_m1_dlq_small_scale_routing PASSED         [ 10%]
+../tests/test_outputs.py::test_m1_poison_pill_dlq_and_exponential_backoff PASSED [ 20%]
+../tests/test_outputs.py::test_m1_rubric_validator_and_exponential_backoff PASSED [ 30%]
+../tests/test_outputs.py::test_m1_seed_determinism_and_outage_baseline PASSED [ 40%]
+../tests/test_outputs.py::test_m2_concurrent_16_workers_skip_locked_and_monotonic_fencing PASSED [ 50%]
+../tests/test_outputs.py::test_m2_zombie_reclamation_and_full_queue_drain PASSED [ 60%]
+../tests/test_outputs.py::test_m3_canonical_locks_16_workers_zero_deadlocks PASSED [ 70%]
+../tests/test_outputs.py::test_m3_rollup_accuracy_boundary_and_503_mapping PASSED [ 80%]
+../tests/test_outputs.py::test_m4_append_only_reconcile_awards_immutability_and_idempotency PASSED [ 90%]
+../tests/test_outputs.py::test_m4_reconcile_small_scale_invariants PASSED [100%]
+
+============================= 10 passed in 45.23s ==============================

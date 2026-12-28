@@ -1,0 +1,46 @@
+id: edtech_queue_recover_harbor_16996
+name: EdTech Grading-Queue and Credential Recovery (Poison-Pill DLQ, Zombie Lease Fencing, Canonical Locks, Append-Only Reconciliation)
+category: backend
+track: B4-edtech-incident-diagnosis-recovery
+difficulty: hard
+language: python
+runtime:
+  python: "3.12"
+  database: "postgres:16-alpine"
+  cpus: 2
+  memory_gb: 1.5
+  offline: true
+  network_policy: internal_bridge_only
+seed: 616996
+dataset:
+  courses: 12
+  learners: 420
+  submissions: 2400
+  valid_jobs: 2382
+  poison_pills: 18
+  zombie_leases: 64
+  duplicate_grades: 24
+  missed_awards: 95
+budgets:
+  max_queue_lag: 0
+  max_deadlocks: 0
+  max_stale_overwrites: 0
+  max_drift: 0
+  min_mutation_kill_rate: 0.90
+  max_cold_build_sec: 90
+  max_verifier_sec: 120
+milestones:
+  dag: milestones/DAG.json
+  trace: milestones/trace.jsonl
+  checkpoints_dir: checkpoints
+evaluation:
+  instruction: instruction.md
+  solution: solution/solve.sh
+  patch: solution/reference.patch
+  alt_patch: solution/alt_impl.patch
+  tests:
+    - tests/test_outputs.py
+    - tests/test_anti_cheat.py
+  verify_all: audit/verify_all.sh
+license: MIT
+author: BirchDeploy <birchdeploy@users.noreply.local>

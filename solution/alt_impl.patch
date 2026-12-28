@@ -1,0 +1,876 @@
+diff -ruN base/environment/app/gradebook_sync.py alt/environment/app/gradebook_sync.py
+--- a/environment/app/gradebook_sync.py	2026-12-28 14:05:02.229594330 +0800
++++ b/environment/app/gradebook_sync.py	2026-12-28 13:58:42.918230021 +0800
+@@ -1,90 +1,21 @@
+ # SPDX-License-Identifier: MIT
+-"""Degraded baseline gradebook rollup sync (locks courses/learners in opposite order -> 40P01)."""
++"""Alternative gradebook sync using canonical PostgreSQL advisory locks and CTE upserts."""
+ 
+ from __future__ import annotations
+ 
+ import time
++import zlib
+ from collections.abc import Sequence
+ 
+ from app.clock import VirtualClock
+ from app.db import DatabaseClient
+ 
++_LOCK_NS_COURSE = 1001
++_LOCK_NS_LEARNER = 2002
+ 
+-def _refresh_rollup_sql(
+-    cur: object,
+-    pairs: list[tuple[str, str]],
+-    course_ids: list[str],
+-    learner_ids: list[str],
+-    now: object,
+-) -> None:
+-    """Update gradebook_rollups, courses, and learners from grade_ledger sums."""
+-    for cid, lid in pairs:
+-        cur.execute(  # type: ignore[attr-defined]
+-            "SELECT c.passing_score, c.required_assessments, "
+-            "COUNT(sub.submission_id), "
+-            "COALESCE(SUM(CASE WHEN sub.net_score >= c.passing_score THEN 1 ELSE 0 END), 0), "
+-            "COALESCE(SUM(sub.net_score), 0.0) "
+-            "FROM courses c "
+-            "LEFT JOIN ("
+-            "  SELECT submission_id, SUM(score_delta) AS net_score "
+-            "  FROM grade_ledger "
+-            "  WHERE course_id = %s AND learner_id = %s "
+-            "  GROUP BY submission_id"
+-            ") sub ON TRUE "
+-            "WHERE c.course_id = %s "
+-            "GROUP BY c.passing_score, c.required_assessments",
+-            (cid, lid, cid),
+-        )
+-        row = cur.fetchone()  # type: ignore[attr-defined]
+-        if not row:
+-            continue
+-        req_n = int(row[1])
+-        g_cnt = int(row[2])
+-        p_cnt = int(row[3])
+-        tot = round(float(row[4]), 2)
+-        avg = round(tot / g_cnt, 2) if g_cnt > 0 else 0.0
+-        elig = g_cnt == req_n and p_cnt == req_n
+-        cur.execute(  # type: ignore[attr-defined]
+-            "INSERT INTO gradebook_rollups "
+-            "(course_id, learner_id, graded_count, passed_count, total_score, avg_score, "
+-            "eligible_for_award, updated_at) "
+-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
+-            "ON CONFLICT (course_id, learner_id) DO UPDATE SET "
+-            "graded_count = EXCLUDED.graded_count, passed_count = EXCLUDED.passed_count, "
+-            "total_score = EXCLUDED.total_score, avg_score = EXCLUDED.avg_score, "
+-            "eligible_for_award = EXCLUDED.eligible_for_award, updated_at = EXCLUDED.updated_at",
+-            (cid, lid, g_cnt, p_cnt, tot, avg, elig, now),
+-        )
+-
+-    for cid in course_ids:
+-        cur.execute(  # type: ignore[attr-defined]
+-            "SELECT COALESCE(SUM(graded_count), 0), COALESCE(SUM(passed_count), 0), "
+-            "COALESCE(SUM(total_score), 0.0) FROM gradebook_rollups WHERE course_id = %s",
+-            (cid,),
+-        )
+-        g_sum, p_sum, t_sum = cur.fetchone()  # type: ignore[attr-defined]
+-        g_i, p_i, t_f = int(g_sum), int(p_sum), float(t_sum)
+-        c_avg = round(t_f / g_i, 2) if g_i > 0 else 0.0
+-        cur.execute(  # type: ignore[attr-defined]
+-            "UPDATE courses SET graded_submissions = %s, passed_submissions = %s, "
+-            "avg_score = %s, updated_at = %s WHERE course_id = %s",
+-            (g_i, p_i, c_avg, now, cid),
+-        )
+ 
+-    for lid in learner_ids:
+-        cur.execute(  # type: ignore[attr-defined]
+-            "SELECT COALESCE(SUM(graded_count), 0), COALESCE(SUM(total_score), 0.0) "
+-            "FROM gradebook_rollups WHERE learner_id = %s",
+-            (lid,),
+-        )
+-        g_sum, t_sum = cur.fetchone()  # type: ignore[attr-defined]
+-        g_i, t_f = int(g_sum), float(t_sum)
+-        l_avg = round(t_f / g_i, 2) if g_i > 0 else 0.0
+-        cur.execute(  # type: ignore[attr-defined]
+-            "UPDATE learners SET graded_submissions = %s, avg_score = %s, updated_at = %s "
+-            "WHERE learner_id = %s",
+-            (g_i, l_avg, now, lid),
+-        )
++def _advisory_key(entity_id: str) -> int:
++    return int(zlib.crc32(entity_id.encode("utf-8")) & 0x7FFFFFFF)
+ 
+ 
+ def sync_gradebook_batch(
+@@ -94,45 +25,105 @@
+     direction: str = "auto",
+     lock_hold_ms: float = 0.0,
+ ) -> dict[str, int]:
+-    """Degraded baseline: opposite course/learner lock order causes 40P01 deadlocks."""
++    """Acquire sorted pg_advisory_xact_lock(course -> learner) then run CTE batch upserts."""
++    _ = direction
+     if not pairs:
+         return {"synced_pairs": 0, "courses_locked": 0, "learners_locked": 0}
+ 
+-    raw_pairs = list(dict.fromkeys((str(c), str(lr)) for c, lr in pairs))
+-    course_ids = list(dict.fromkeys(c for c, _ in raw_pairs))
+-    learner_ids = list(dict.fromkeys(lr for _, lr in raw_pairs))
++    ordered_pairs = sorted({(str(c), str(lr)) for c, lr in pairs})
++    course_ids = sorted({c for c, _ in ordered_pairs})
++    learner_ids = sorted({lr for _, lr in ordered_pairs})
++    course_keys = sorted({_advisory_key(c) for c in course_ids})
++    learner_keys = sorted({_advisory_key(lr) for lr in learner_ids})
+     now = clock.now()
+ 
+-    if direction == "auto":
+-        parity = sum(ord(ch) for ch in raw_pairs[0][1]) % 2
+-        effective_dir = "learner_first" if parity == 1 else "course_first"
+-    else:
+-        effective_dir = direction
+-
+     with db.cursor(commit=True) as cur:
+-        if effective_dir == "learner_first":
+-            for lid in learner_ids:
+-                cur.execute(
+-                    "SELECT learner_id FROM learners WHERE learner_id = %s FOR UPDATE", (lid,)
+-                )
+-            if lock_hold_ms > 0.0:
+-                time.sleep(lock_hold_ms / 1000.0)
+-            for cid in course_ids:
+-                cur.execute("SELECT course_id FROM courses WHERE course_id = %s FOR UPDATE", (cid,))
+-        else:
+-            for cid in course_ids:
+-                cur.execute("SELECT course_id FROM courses WHERE course_id = %s FOR UPDATE", (cid,))
+-            if lock_hold_ms > 0.0:
+-                time.sleep(lock_hold_ms / 1000.0)
+-            for lid in learner_ids:
+-                cur.execute(
+-                    "SELECT learner_id FROM learners WHERE learner_id = %s FOR UPDATE", (lid,)
+-                )
+-
+-        _refresh_rollup_sql(cur, raw_pairs, course_ids, learner_ids, now)
++        for ck in course_keys:
++            cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", (_LOCK_NS_COURSE, ck))
++        if lock_hold_ms > 0.0:
++            time.sleep(lock_hold_ms / 1000.0)
++        for lk in learner_keys:
++            cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", (_LOCK_NS_LEARNER, lk))
++
++        pair_ph = ",".join(["(%s::text, %s::text)"] * len(ordered_pairs))
++        pair_args: list[object] = []
++        for cid, lid in ordered_pairs:
++            pair_args.extend([cid, lid])
++        cur.execute(
++            f"WITH target_pairs(course_id, learner_id) AS (VALUES {pair_ph}), "
++            "sub_net AS ("
++            "  SELECT gl.course_id, gl.learner_id, gl.submission_id, "
++            "         SUM(gl.score_delta) AS net_score "
++            "  FROM grade_ledger gl "
++            "  JOIN target_pairs tp "
++            "    ON tp.course_id = gl.course_id AND tp.learner_id = gl.learner_id "
++            "  GROUP BY gl.course_id, gl.learner_id, gl.submission_id"
++            "), agg AS ("
++            "  SELECT tp.course_id, tp.learner_id, c.required_assessments, "
++            "         COUNT(s.submission_id) AS g_cnt, "
++            "         COALESCE(SUM(CASE WHEN s.net_score >= c.passing_score THEN 1 ELSE 0 END), 0) "
++            "           AS p_cnt, "
++            "         ROUND(COALESCE(SUM(s.net_score), 0.0)::numeric, 2) AS tot_s "
++            "  FROM target_pairs tp "
++            "  JOIN courses c ON c.course_id = tp.course_id "
++            "  LEFT JOIN sub_net s "
++            "    ON s.course_id = tp.course_id AND s.learner_id = tp.learner_id "
++            "  GROUP BY tp.course_id, tp.learner_id, c.required_assessments"
++            ") "
++            "INSERT INTO gradebook_rollups "
++            "(course_id, learner_id, graded_count, passed_count, total_score, avg_score, "
++            " eligible_for_award, updated_at) "
++            "SELECT course_id, learner_id, g_cnt, p_cnt, tot_s, "
++            "       CASE WHEN g_cnt > 0 THEN ROUND((tot_s / g_cnt)::numeric, 2) ELSE 0.00 END, "
++            "       (g_cnt = required_assessments AND p_cnt = required_assessments), %s "
++            "FROM agg "
++            "ORDER BY course_id, learner_id "
++            "ON CONFLICT (course_id, learner_id) DO UPDATE SET "
++            "  graded_count = EXCLUDED.graded_count, passed_count = EXCLUDED.passed_count, "
++            "  total_score = EXCLUDED.total_score, avg_score = EXCLUDED.avg_score, "
++            "  eligible_for_award = EXCLUDED.eligible_for_award, updated_at = EXCLUDED.updated_at",
++            (*pair_args, now),
++        )
++
++        c_ph = ",".join(["%s"] * len(course_ids))
++        cur.execute(
++            f"WITH c_agg AS ("
++            f"  SELECT course_id, COALESCE(SUM(graded_count), 0) AS gs, "
++            f"         COALESCE(SUM(passed_count), 0) AS ps, "
++            f"         COALESCE(SUM(total_score), 0.0) AS ts "
++            f"  FROM gradebook_rollups WHERE course_id IN ({c_ph}) GROUP BY course_id"
++            f") "
++            "UPDATE courses c "
++            "SET graded_submissions = COALESCE(a.gs, 0), passed_submissions = COALESCE(a.ps, 0), "
++            "    avg_score = CASE WHEN COALESCE(a.gs, 0) > 0 "
++            "                     THEN ROUND((a.ts / a.gs)::numeric, 2) ELSE 0.00 END, "
++            "    updated_at = %s "
++            f"FROM (SELECT course_id FROM courses WHERE course_id IN ({c_ph})) k "
++            "LEFT JOIN c_agg a ON a.course_id = k.course_id "
++            "WHERE c.course_id = k.course_id",
++            (*course_ids, now, *course_ids),
++        )
++
++        l_ph = ",".join(["%s"] * len(learner_ids))
++        cur.execute(
++            f"WITH l_agg AS ("
++            f"  SELECT learner_id, COALESCE(SUM(graded_count), 0) AS gs, "
++            f"         COALESCE(SUM(total_score), 0.0) AS ts "
++            f"  FROM gradebook_rollups WHERE learner_id IN ({l_ph}) GROUP BY learner_id"
++            f") "
++            "UPDATE learners lr "
++            "SET graded_submissions = COALESCE(a.gs, 0), "
++            "    avg_score = CASE WHEN COALESCE(a.gs, 0) > 0 "
++            "                     THEN ROUND((a.ts / a.gs)::numeric, 2) ELSE 0.00 END, "
++            "    updated_at = %s "
++            f"FROM (SELECT learner_id FROM learners WHERE learner_id IN ({l_ph})) k "
++            "LEFT JOIN l_agg a ON a.learner_id = k.learner_id "
++            "WHERE lr.learner_id = k.learner_id",
++            (*learner_ids, now, *learner_ids),
++        )
+ 
+     return {
+-        "synced_pairs": len(raw_pairs),
++        "synced_pairs": len(ordered_pairs),
+         "courses_locked": len(course_ids),
+         "learners_locked": len(learner_ids),
+     }
+@@ -146,11 +137,7 @@
+     direction: str = "auto",
+     lock_hold_ms: float = 0.0,
+ ) -> dict[str, int]:
+-    """Synchronize a single (course_id, learner_id) gradebook rollup."""
++    """Synchronize a single (course_id, learner_id) gradebook rollup via advisory locks."""
+     return sync_gradebook_batch(
+-        db,
+-        [(course_id, learner_id)],
+-        clock,
+-        direction=direction,
+-        lock_hold_ms=lock_hold_ms,
++        db, [(course_id, learner_id)], clock, direction=direction, lock_hold_ms=lock_hold_ms
+     )
+diff -ruN base/environment/app/lease_manager.py alt/environment/app/lease_manager.py
+--- a/environment/app/lease_manager.py	2026-12-28 14:05:02.229594330 +0800
++++ b/environment/app/lease_manager.py	2026-12-28 14:04:42.433418666 +0800
+@@ -1,5 +1,5 @@
+ # SPDX-License-Identifier: MIT
+-"""Degraded baseline lease manager (missing TTL reclamation, SKIP LOCKED, and fencing)."""
++"""Alternative lease manager using single-statement atomic PostgreSQL CTEs with SKIP LOCKED."""
+ 
+ from __future__ import annotations
+ 
+@@ -16,9 +16,25 @@
+ 
+ 
+ def reclaim_expired_leases(db: DatabaseClient, clock: VirtualClock) -> int:
+-    """Degraded baseline: does not reclaim expired CLAIMED zombie leases."""
+-    _ = (db, clock)
+-    return 0
++    """Reclaim expired CLAIMED jobs via CTE anchored to VirtualClock.now()."""
++    now = clock.now()
++    with db.cursor(commit=True) as cur:
++        cur.execute(
++            "WITH expired AS ("
++            "  SELECT job_id FROM grading_jobs "
++            "  WHERE status = 'CLAIMED' AND lease_expires_at IS NOT NULL "
++            "AND lease_expires_at <= %s "
++            "  FOR UPDATE SKIP LOCKED"
++            ") "
++            "UPDATE grading_jobs j "
++            "SET status = 'PENDING', leased_by = NULL, leased_at = NULL, "
++            "    lease_expires_at = NULL, "
++            "    last_error = COALESCE(j.last_error, 'lease_ttl_expired'), "
++            "    updated_at = %s "
++            "FROM expired e WHERE j.job_id = e.job_id",
++            (now, now),
++        )
++        return int(cur.rowcount)
+ 
+ 
+ def claim_batch(
+@@ -28,48 +44,48 @@
+     clock: VirtualClock,
+     lease_ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
+ ) -> list[dict[str, Any]]:
+-    """Degraded baseline: claims PENDING jobs without FOR UPDATE SKIP LOCKED."""
++    """Atomically claim a batch in a single CTE statement using FOR UPDATE SKIP LOCKED."""
+     now = clock.now()
+     expires = now + timedelta(seconds=lease_ttl_seconds)
+-    with db.cursor(commit=False) as cur:
++    with db.cursor(commit=True) as cur:
+         cur.execute(
+-            "SELECT j.job_id, j.submission_id, j.course_id, j.learner_id, "
+-            "j.attempt_no, j.max_attempts, r.payload_text, r.payload_sha256 "
+-            "FROM grading_jobs j "
+-            "JOIN raw_submissions r ON r.submission_id = j.submission_id "
+-            "WHERE j.status = 'PENDING' "
+-            "ORDER BY j.job_id LIMIT %s",
+-            (batch_size,),
++            "WITH picked AS ("
++            "  SELECT job_id FROM grading_jobs "
++            "  WHERE status = 'PENDING' "
++            "     OR (status = 'RETRYING' AND (next_attempt_at IS NULL OR next_attempt_at <= %s)) "
++            "  ORDER BY job_id "
++            "  FOR UPDATE SKIP LOCKED "
++            "  LIMIT %s"
++            "), updated AS ("
++            "  UPDATE grading_jobs j "
++            "  SET status = 'CLAIMED', attempt_no = j.attempt_no + 1, leased_by = %s, "
++            "      leased_at = %s, lease_expires_at = %s, next_attempt_at = NULL, updated_at = %s "
++            "  FROM picked p "
++            "  WHERE j.job_id = p.job_id "
++            "  RETURNING j.job_id, j.submission_id, j.course_id, j.learner_id, "
++            "            j.attempt_no, j.max_attempts"
++            ") "
++            "SELECT u.job_id, u.submission_id, u.course_id, u.learner_id, "
++            "       u.attempt_no, u.max_attempts, r.payload_text, r.payload_sha256 "
++            "FROM updated u "
++            "JOIN raw_submissions r ON r.submission_id = u.submission_id "
++            "ORDER BY u.job_id",
++            (now, batch_size, worker_id, now, expires, now),
+         )
+         rows = cur.fetchall()
+-
+-    claimed: list[dict[str, Any]] = []
+-    if not rows:
+-        return claimed
+-
+-    with db.cursor(commit=True) as cur:
+-        for r in rows:
+-            next_attempt = int(r[4]) + 1
+-            cur.execute(
+-                "UPDATE grading_jobs "
+-                "SET status = 'CLAIMED', attempt_no = %s, leased_by = %s, "
+-                "leased_at = %s, lease_expires_at = %s, updated_at = %s "
+-                "WHERE job_id = %s",
+-                (next_attempt, worker_id, now, expires, now, str(r[0])),
+-            )
+-            claimed.append(
+-                {
+-                    "job_id": str(r[0]),
+-                    "submission_id": str(r[1]),
+-                    "course_id": str(r[2]),
+-                    "learner_id": str(r[3]),
+-                    "attempt_no": next_attempt,
+-                    "max_attempts": int(r[5]),
+-                    "payload_text": str(r[6]),
+-                    "payload_sha256": str(r[7]),
+-                }
+-            )
+-    return claimed
++    return [
++        {
++            "job_id": str(r[0]),
++            "submission_id": str(r[1]),
++            "course_id": str(r[2]),
++            "learner_id": str(r[3]),
++            "attempt_no": int(r[4]),
++            "max_attempts": int(r[5]),
++            "payload_text": str(r[6]),
++            "payload_sha256": str(r[7]),
++        }
++        for r in rows
++    ]
+ 
+ 
+ def complete_job_fenced(
+@@ -81,47 +97,49 @@
+     clock: VirtualClock,
+     raise_on_stale: bool = False,
+ ) -> bool:
+-    """Degraded baseline: overwrites completion without attempt_no or leased_by fencing."""
+-    _ = (worker_id, raise_on_stale)
++    """Single-statement CTE completing a fenced job and appending grade_ledger atomically."""
+     now = clock.now()
++    attempt_no = int(job["attempt_no"])
++    idem = f"grade:{job['submission_id']}:attempt:{attempt_no}"
+     with db.cursor(commit=True) as cur:
+         cur.execute(
+-            "UPDATE grading_jobs "
+-            "SET status = 'COMPLETED', final_score = %s, passed = %s, "
+-            "leased_by = NULL, lease_expires_at = NULL, completed_at = %s, updated_at = %s "
+-            "WHERE job_id = %s",
+-            (score, passed, now, now, job["job_id"]),
+-        )
+-        idem = f"grade:{job['submission_id']}:attempt:{job['attempt_no']}:unfenced"
+-        cur.execute(
+-            "INSERT INTO grade_ledger (submission_id, course_id, learner_id, attempt_no, "
+-            "entry_type, score_delta, passed, reason, idempotency_key, recorded_at) "
+-            "VALUES (%s, %s, %s, %s, 'GRADE', %s, %s, 'graded_submission', %s, %s) "
+-            "ON CONFLICT (idempotency_key) DO NOTHING",
++            "WITH fenced AS ("
++            "  UPDATE grading_jobs "
++            "  SET status = 'COMPLETED', final_score = %s, passed = %s, "
++            "      leased_by = NULL, lease_expires_at = NULL, completed_at = %s, updated_at = %s "
++            "  WHERE job_id = %s AND status = 'CLAIMED' AND attempt_no = %s AND leased_by = %s "
++            "  RETURNING submission_id, course_id, learner_id, attempt_no"
++            "), appended AS ("
++            "  INSERT INTO grade_ledger (submission_id, course_id, learner_id, attempt_no, "
++            "    entry_type, score_delta, passed, reason, idempotency_key, recorded_at) "
++            "  SELECT submission_id, course_id, learner_id, attempt_no, "
++            "         'GRADE', %s, %s, 'graded_submission', %s, %s "
++            "  FROM fenced "
++            "  ON CONFLICT (idempotency_key) DO NOTHING "
++            "  RETURNING ledger_id"
++            ") "
++            "SELECT (SELECT COUNT(*) FROM fenced), (SELECT COUNT(*) FROM appended)",
+             (
+-                job["submission_id"],
+-                job["course_id"],
+-                job["learner_id"],
+-                int(job["attempt_no"]),
+-                score,
+-                passed,
+-                idem,
+-                now,
++                score, passed, now, now,
++                job["job_id"], attempt_no, worker_id,
++                score, passed, idem, now,
+             ),
+         )
++        fenced_count = int(cur.fetchone()[0])
++
++    if fenced_count != 1:
++        if raise_on_stale:
++            raise StaleFenceError(
++                f"stale fence rejected job={job['job_id']} att={attempt_no} w={worker_id}"
++            )
++        return False
+     return True
+ 
+ 
+ def get_queue_status(db: DatabaseClient, clock: VirtualClock) -> dict[str, Any]:
+     """Return queue counts, expired zombie count, DLQ rows, lag, and raw_submissions SHA-256."""
+     now = clock.now()
+-    counts = {
+-        "PENDING": 0,
+-        "CLAIMED": 0,
+-        "RETRYING": 0,
+-        "COMPLETED": 0,
+-        "DEAD_LETTERED": 0,
+-    }
++    counts = {"PENDING": 0, "CLAIMED": 0, "RETRYING": 0, "COMPLETED": 0, "DEAD_LETTERED": 0}
+     with db.cursor(commit=False) as cur:
+         cur.execute("SELECT status, COUNT(*) FROM grading_jobs GROUP BY status")
+         for st, cnt in cur.fetchall():
+diff -ruN base/environment/app/queue_worker.py alt/environment/app/queue_worker.py
+--- a/environment/app/queue_worker.py	2026-12-28 14:05:02.229594330 +0800
++++ b/environment/app/queue_worker.py	2026-12-28 14:04:42.477419057 +0800
+@@ -1,10 +1,12 @@
+ # SPDX-License-Identifier: MIT
+-"""Degraded baseline queue worker (crashes on poison payloads, lacks DLQ and backoff)."""
++"""Alternative queue worker: iterative UTF-8 validator, savepoint DLQ isolation, and backoff."""
+ 
+ from __future__ import annotations
+ 
+ import json
++import math
+ from collections.abc import Callable
++from datetime import timedelta
+ from typing import Any
+ 
+ from app.clock import VirtualClock
+@@ -41,21 +43,78 @@
+     base: float = DEFAULT_BACKOFF_BASE_SECONDS,
+     cap: float = DEFAULT_BACKOFF_CAP_SECONDS,
+ ) -> float:
+-    """Degraded baseline: zero backoff causes tight crash loops."""
+-    _ = (attempt_no, base, cap)
+-    return 0.0
++    """Compute capped power-of-two exponential backoff."""
++    exp = max(0, int(attempt_no) - 1)
++    raw = float(base) * float(1 << min(exp, 16))
++    return float(cap) if raw > float(cap) else raw
++
++
++def _validate_strings_iteratively(root: Any) -> None:
++    stack: list[Any] = [root]
++    while stack:
++        cur = stack.pop()
++        if isinstance(cur, str):
++            if "\x00" in cur:
++                raise PoisonPayloadError("INVALID_UTF8", "nul byte detected")
++            try:
++                cur.encode("utf-8", errors="strict")
++            except UnicodeEncodeError as exc:
++                raise PoisonPayloadError("INVALID_UTF8", f"bad surrogate: {exc.reason}") from exc
++        elif isinstance(cur, list):
++            stack.extend(cur)
++        elif isinstance(cur, dict):
++            stack.extend(cur.keys())
++            stack.extend(cur.values())
++
++
++def _parse_json_strict(payload_text: str) -> dict[str, Any]:
++    def _ban_const(tok: str) -> Any:
++        raise PoisonPayloadError("INVALID_RUBRIC", f"non-finite constant {tok}")
++
++    try:
++        parsed = json.loads(payload_text, parse_constant=_ban_const)
++    except PoisonPayloadError:
++        raise
++    except Exception as exc:
++        raise PoisonPayloadError("MALFORMED_JSON", str(exc)) from exc
++    if not isinstance(parsed, dict):
++        raise PoisonPayloadError("INVALID_RUBRIC", "top-level rubric payload must be dict")
++    return parsed
+ 
+ 
+ def validate_and_score_rubric(payload_text: str) -> float:
+-    """Degraded baseline: unguarded JSON/UTF-8/rubric parsing crashes on poison pills."""
+-    data = json.loads(payload_text)
+-    note = str(data.get("note", ""))
+-    note.encode("utf-8")
+-    items = data["items"]
+-    total = sum(
+-        float(it["weight"]) * (float(it["earned"]) / float(it["max"])) * 100.0 for it in items
+-    )
+-    return round(total, 2)
++    """Validate payload via iterative UTF-8 pass and strict rubric bounds."""
++    if not isinstance(payload_text, str) or not payload_text.strip():
++        raise PoisonPayloadError("INVALID_UTF8", "empty rubric payload")
++    _validate_strings_iteratively(payload_text)
++    doc = _parse_json_strict(payload_text)
++    _validate_strings_iteratively(doc)
++
++    if doc.get("rubric_version") != 1:
++        raise PoisonPayloadError("INVALID_RUBRIC", "unsupported rubric_version")
++    items = doc.get("items")
++    if not isinstance(items, list) or not items:
++        raise PoisonPayloadError("INVALID_RUBRIC", "empty rubric items")
++
++    weight_sum = score_sum = 0.0
++    for item in items:
++        if not isinstance(item, dict):
++            raise PoisonPayloadError("INVALID_RUBRIC", "non-object rubric item")
++        vals = [item.get("weight"), item.get("earned"), item.get("max")]
++        if any(
++            isinstance(v, bool) or not isinstance(v, int | float) or not math.isfinite(v)
++            for v in vals
++        ):
++            raise PoisonPayloadError("INVALID_RUBRIC", "invalid numeric value in rubric item")
++        w_f, e_f, m_f = float(vals[0]), float(vals[1]), float(vals[2])
++        if w_f <= 0.0 or m_f <= 0.0 or e_f < 0.0 or e_f > m_f:
++            raise PoisonPayloadError("INVALID_RUBRIC", "rubric numeric bounds violated")
++        weight_sum += w_f
++        score_sum += w_f * (e_f / m_f) * 100.0
++
++    if not math.isclose(weight_sum, 1.0, abs_tol=1e-3):
++        raise PoisonPayloadError("INVALID_RUBRIC", f"weight sum mismatch: {weight_sum}")
++    return round(score_sum, 2)
+ 
+ 
+ def route_to_dlq(
+@@ -66,9 +125,32 @@
+     backoff_seconds: float,
+     clock: VirtualClock,
+ ) -> bool:
+-    """Degraded baseline: dead-letter routing is unimplemented."""
+-    _ = (db, job, error_code, error_detail, backoff_seconds, clock)
+-    raise NotImplementedError("grading_dlq routing not implemented")
++    """Dead-letter a fenced job using an explicit PostgreSQL SAVEPOINT guard."""
++    now, detail = clock.now(), error_detail[:240]
++    with db.cursor(commit=True) as cur:
++        cur.execute("SAVEPOINT sp_dlq_route")
++        cur.execute(
++            "UPDATE grading_jobs SET status = 'DEAD_LETTERED', last_error = %s, "
++            "leased_by = NULL, lease_expires_at = NULL, next_attempt_at = NULL, updated_at = %s "
++            "WHERE job_id = %s AND status = 'CLAIMED' AND attempt_no = %s",
++            (f"{error_code}: {detail}"[:240], now, job["job_id"], int(job["attempt_no"])),
++        )
++        if cur.rowcount != 1:
++            cur.execute("ROLLBACK TO SAVEPOINT sp_dlq_route")
++            return False
++        cur.execute(
++            "INSERT INTO grading_dlq (job_id, submission_id, course_id, learner_id, "
++            "error_code, error_detail, attempt_no, backoff_seconds, payload_sha256, "
++            "dead_lettered_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
++            "ON CONFLICT (job_id) DO NOTHING",
++            (
++                job["job_id"], job["submission_id"], job["course_id"], job["learner_id"],
++                error_code, detail, int(job["attempt_no"]), round(float(backoff_seconds), 2),
++                job["payload_sha256"], now,
++            ),
++        )
++        cur.execute("RELEASE SAVEPOINT sp_dlq_route")
++    return True
+ 
+ 
+ def schedule_retry(
+@@ -79,18 +161,27 @@
+     base_backoff: float = DEFAULT_BACKOFF_BASE_SECONDS,
+     cap_backoff: float = DEFAULT_BACKOFF_CAP_SECONDS,
+ ) -> dict[str, Any]:
+-    """Degraded baseline: immediately re-queues without exponential backoff or cap."""
+-    _ = (base_backoff, cap_backoff)
++    """Apply capped exponential backoff or route exhausted job to grading_dlq."""
++    att = int(job["attempt_no"])
++    backoff = compute_backoff_seconds(att, base=base_backoff, cap=cap_backoff)
++    if att >= int(job["max_attempts"]):
++        route_to_dlq(db, job, "MAX_ATTEMPTS_EXCEEDED", error_detail, backoff, clock)
++        return {"status": "DEAD_LETTERED", "backoff_seconds": backoff}
++
+     now = clock.now()
++    next_at = now + timedelta(seconds=backoff)
+     with db.cursor(commit=True) as cur:
+         cur.execute(
+-            "UPDATE grading_jobs "
+-            "SET status = 'PENDING', leased_by = NULL, lease_expires_at = NULL, "
+-            "next_attempt_at = NULL, last_error = %s, updated_at = %s "
+-            "WHERE job_id = %s",
+-            (error_detail[:240], now, job["job_id"]),
++            "UPDATE grading_jobs SET status = 'RETRYING', leased_by = NULL, "
++            "lease_expires_at = NULL, next_attempt_at = %s, last_error = %s, updated_at = %s "
++            "WHERE job_id = %s AND status = 'CLAIMED' AND attempt_no = %s",
++            (next_at, error_detail[:240], now, job["job_id"], att),
+         )
+-    return {"status": "PENDING", "backoff_seconds": 0.0}
++    return {
++        "status": "RETRYING",
++        "backoff_seconds": backoff,
++        "next_attempt_at": next_at.isoformat(),
++    }
+ 
+ 
+ def _load_passing_scores(db: DatabaseClient) -> dict[str, float]:
+@@ -108,16 +199,27 @@
+     transient_error_fn: Callable[[dict[str, Any]], None] | None = None,
+     sync_rollup: bool = False,
+ ) -> dict[str, Any]:
+-    """Degraded baseline: does not isolate poison pills or backoff transient errors."""
+-    score = validate_and_score_rubric(job["payload_text"])
++    """Grade one job with poison-pill isolation and fenced persistence."""
++    try:
++        score = validate_and_score_rubric(job["payload_text"])
++    except PoisonPayloadError as exc:
++        backoff = compute_backoff_seconds(int(job["attempt_no"]))
++        ok = route_to_dlq(db, job, exc.code, exc.detail, backoff, clock)
++        return (
++            {"status": "DEAD_LETTERED", "error_code": exc.code, "backoff_seconds": backoff}
++            if ok
++            else {"status": "STALE_REJECTED"}
++        )
++
+     if transient_error_fn is not None:
+-        transient_error_fn(job)
++        try:
++            transient_error_fn(job)
++        except TransientGradingError as exc:
++            return schedule_retry(db, job, str(exc), clock)
+ 
+     scores_map = passing_scores if passing_scores is not None else _load_passing_scores(db)
+-    passing_score = scores_map.get(job["course_id"], 70.0)
+-    passed = score >= passing_score
+-    committed = complete_job_fenced(db, job, worker_id, score, passed, clock)
+-    if not committed:
++    passed = score >= scores_map.get(job["course_id"], 70.0)
++    if not complete_job_fenced(db, job, worker_id, score, passed, clock):
+         return {"status": "STALE_REJECTED"}
+     if sync_rollup:
+         sync_gradebook_entry(db, job["course_id"], job["learner_id"], clock)
+@@ -133,53 +235,48 @@
+     lease_ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
+     sync_rollups: bool = True,
+ ) -> dict[str, Any]:
+-    """Drain claimable grading jobs until lag is cleared or max_rounds reached."""
++    """Reclaim zombies and drain all claimable jobs in batches."""
+     reclaimed = reclaim_expired_leases(db, clock)
+     passing_scores = _load_passing_scores(db)
+-    processed = completed = dead_lettered = retrying = stale_rejected = 0
++    counts = {
++        "processed": 0,
++        "completed": 0,
++        "dead_lettered": 0,
++        "retrying": 0,
++        "stale_rejected": 0,
++    }
+ 
+     for _ in range(max_rounds):
+         batch = claim_batch(
+-            db,
+-            worker_id=worker_id,
+-            batch_size=batch_size,
+-            clock=clock,
++            db, worker_id=worker_id, batch_size=batch_size, clock=clock,
+             lease_ttl_seconds=lease_ttl_seconds,
+         )
+         if not batch:
+             break
+-        touched_pairs: list[tuple[str, str]] = []
++        pairs: set[tuple[str, str]] = set()
+         for job in batch:
+             res = process_job(
+-                db,
+-                job,
+-                worker_id=worker_id,
+-                clock=clock,
+-                passing_scores=passing_scores,
+-                sync_rollup=False,
++                db, job, worker_id=worker_id, clock=clock,
++                passing_scores=passing_scores, sync_rollup=False,
+             )
+-            processed += 1
++            counts["processed"] += 1
+             st = res["status"]
+             if st == "COMPLETED":
+-                completed += 1
+-                touched_pairs.append((job["course_id"], job["learner_id"]))
++                counts["completed"] += 1
++                pairs.add((job["course_id"], job["learner_id"]))
+             elif st == "DEAD_LETTERED":
+-                dead_lettered += 1
++                counts["dead_lettered"] += 1
+             elif st == "RETRYING":
+-                retrying += 1
++                counts["retrying"] += 1
+             elif st == "STALE_REJECTED":
+-                stale_rejected += 1
+-        if sync_rollups and touched_pairs:
+-            sync_gradebook_batch(db, touched_pairs, clock)
++                counts["stale_rejected"] += 1
++        if sync_rollups and pairs:
++            sync_gradebook_batch(db, sorted(pairs), clock)
+ 
+     status = get_queue_status(db, clock)
+     return {
+         "reclaimed": reclaimed,
+-        "processed": processed,
+-        "completed": completed,
+-        "dead_lettered": dead_lettered,
+-        "retrying": retrying,
+-        "stale_rejected": stale_rejected,
++        **counts,
+         "remaining_lag": status["lag"],
+         "dlq_rows": status["dlq_rows"],
+     }
+diff -ruN base/environment/app/reconcile_service.py alt/environment/app/reconcile_service.py
+--- a/environment/app/reconcile_service.py	2026-12-28 14:05:02.229594330 +0800
++++ b/environment/app/reconcile_service.py	2026-12-28 14:04:42.513419376 +0800
+@@ -1,12 +1,16 @@
+ # SPDX-License-Identifier: MIT
+-"""Degraded baseline reconciliation service (append-only corrections and awards unimplemented)."""
++"""Alternative reconciliation service using single-statement CTE append-only inserts."""
+ 
+ from __future__ import annotations
+ 
++import zlib
+ from typing import Any
+ 
+ from app.clock import VirtualClock
+ from app.db import DatabaseClient, compute_raw_submissions_sha256
++from app.gradebook_sync import sync_gradebook_batch
++
++_LOCK_NS_LEARNER = 2002
+ 
+ 
+ def compute_drift_report(db: DatabaseClient) -> dict[str, Any]:
+@@ -92,9 +96,7 @@
+         cur.execute("SELECT COUNT(*) FROM completion_awards")
+         total_awards = int(cur.fetchone()[0])
+ 
+-    drift = (
+-        grade_drift_count + missing_awards_count + spurious_awards_count + rollup_drift_count
+-    )
++    drift = grade_drift_count + missing_awards_count + spurious_awards_count + rollup_drift_count
+     return {
+         "total_corrections": total_corrections,
+         "total_awards": total_awards,
+@@ -108,6 +110,95 @@
+ 
+ 
+ def reconcile_recovery(db: DatabaseClient, clock: VirtualClock) -> dict[str, Any]:
+-    """Degraded baseline: append-only ledger correction and award backfill not implemented."""
+-    _ = (db, clock)
+-    raise NotImplementedError("append-only recovery reconciliation not implemented")
++    """CTE-driven append-only corrections and idempotent completion awards."""
++    now = clock.now()
++    with db.cursor(commit=True) as cur:
++        cur.execute(
++            "WITH drifted AS ("
++            "  SELECT j.submission_id, j.course_id, j.learner_id, j.attempt_no, "
++            "         j.passed, "
++            "ROUND((j.final_score - COALESCE(SUM(l.score_delta), 0.0))::numeric, 2) "
++            "AS corr_delta, "
++            "         COALESCE(MAX(l.ledger_id), 0) AS max_lid "
++            "  FROM grading_jobs j "
++            "  LEFT JOIN grade_ledger l ON l.submission_id = j.submission_id "
++            "  WHERE j.status = 'COMPLETED' "
++            "  GROUP BY j.submission_id, j.course_id, j.learner_id, j.attempt_no, "
++            "           j.final_score, j.passed "
++            "  HAVING ABS(j.final_score - COALESCE(SUM(l.score_delta), 0.0)) > 0.005"
++            "), inserted AS ("
++            "  INSERT INTO grade_ledger (submission_id, course_id, learner_id, attempt_no, "
++            "    entry_type, score_delta, passed, reason, idempotency_key, recorded_at) "
++            "  SELECT submission_id, course_id, learner_id, attempt_no, "
++            "         'CORRECTION', corr_delta, passed, 'cte_duplicate_reversal', "
++            "         'correction:' || submission_id || ':maxid:' || max_lid::text, %s "
++            "  FROM drifted ORDER BY submission_id "
++            "  ON CONFLICT (idempotency_key) DO NOTHING "
++            "  RETURNING ledger_id"
++            ") SELECT COUNT(*) FROM inserted",
++            (now,),
++        )
++        corrections_posted = int(cur.fetchone()[0])
++
++        cur.execute("SELECT course_id, learner_id FROM enrollments ORDER BY course_id, learner_id")
++        all_pairs = [(str(c), str(lr)) for c, lr in cur.fetchall()]
++
++    if all_pairs:
++        sync_gradebook_batch(db, all_pairs, clock)
++
++    with db.cursor(commit=True) as cur:
++        cur.execute(
++            "WITH sub_net AS ("
++            "  SELECT j.submission_id, j.course_id, j.learner_id, j.final_score, "
++            "         COALESCE(SUM(l.score_delta), 0.0) AS net_score "
++            "  FROM grading_jobs j "
++            "  LEFT JOIN grade_ledger l ON l.submission_id = j.submission_id "
++            "  WHERE j.status = 'COMPLETED' "
++            "  GROUP BY j.submission_id, j.course_id, j.learner_id, j.final_score"
++            "), eligible AS ("
++            "  SELECT e.course_id, e.learner_id, ROUND(AVG(s.net_score), 2) AS avg_score "
++            "  FROM enrollments e "
++            "  JOIN courses c ON c.course_id = e.course_id "
++            "  JOIN sub_net s ON s.course_id = e.course_id AND s.learner_id = e.learner_id "
++            "  GROUP BY e.course_id, e.learner_id, c.required_assessments, c.passing_score "
++            "  HAVING COUNT(s.submission_id) = c.required_assessments "
++            "     AND SUM(CASE WHEN s.net_score >= c.passing_score "
++            "                  AND ABS(s.net_score - s.final_score) <= 0.005 "
++            "             THEN 1 ELSE 0 END) = c.required_assessments"
++            "), inserted AS ("
++            "  INSERT INTO completion_awards (course_id, learner_id, award_code, avg_score, "
++            "    idempotency_key, issued_at) "
++            "  SELECT el.course_id, el.learner_id, "
++            "         'AWD-' || el.course_id || '-' || el.learner_id, "
++            "         el.avg_score, 'award:' || el.course_id || ':' || el.learner_id, %s "
++            "  FROM eligible el "
++            "  ORDER BY el.course_id, el.learner_id "
++            "  ON CONFLICT (course_id, learner_id) DO NOTHING "
++            "  RETURNING award_id"
++            ") SELECT COUNT(*) FROM inserted",
++            (now,),
++        )
++        awards_issued = int(cur.fetchone()[0])
++
++        cur.execute("SELECT learner_id FROM learners ORDER BY learner_id")
++        l_keys = sorted(
++            {int(zlib.crc32(str(r[0]).encode("utf-8")) & 0x7FFFFFFF) for r in cur.fetchall()}
++        )
++        for lk in l_keys:
++            cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", (_LOCK_NS_LEARNER, lk))
++        cur.execute(
++            "UPDATE learners l "
++            "SET completed_courses = COALESCE(a.cnt, 0), updated_at = %s "
++            "FROM ("
++            "  SELECT lr.learner_id, COUNT(ca.award_id) AS cnt "
++            "  FROM learners lr LEFT JOIN completion_awards ca ON ca.learner_id = lr.learner_id "
++            "  GROUP BY lr.learner_id"
++            ") a WHERE l.learner_id = a.learner_id",
++            (now,),
++        )
++
++    return {
++        "corrections_posted": corrections_posted,
++        "awards_issued": awards_issued,
++        **compute_drift_report(db),
++    }

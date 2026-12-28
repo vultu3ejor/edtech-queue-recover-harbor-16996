@@ -1,0 +1,38 @@
+[task]
+id = "edtech_queue_recover_harbor_16996"
+name = "EdTech Grading-Queue and Credential Recovery"
+track = "B4"
+domain = "edtech-incident-recovery"
+difficulty = "hard"
+seed = 616996
+license = "MIT"
+author = "BirchDeploy <birchdeploy@users.noreply.local>"
+
+[pillars]
+categories = [
+  "Poison-Pill Guard, Exponential Backoff & Grading DLQ",
+  "VirtualClock Zombie Lease Reclamation & Monotonic Fencing",
+  "Canonical Lock Ordering & Batched Gradebook Rollups",
+  "Append-Only Ledger Reconciliation, Idempotent Awards & Immutability",
+]
+
+[resources]
+max_vcpu = 2
+max_memory_mb = 1536
+containers = 2
+network = "internal_bridge_only"
+build_budget_sec = 90
+test_budget_sec = 120
+mutation_budget_sec = 120
+
+[paths]
+instruction = "instruction.md"
+workspace = "environment"
+solution = "solution/solve.sh"
+reference_patch = "solution/reference.patch"
+alt_impl_patch = "solution/alt_impl.patch"
+tests = "tests"
+milestones_dag = "milestones/DAG.json"
+milestones_trace = "milestones/trace.jsonl"
+checkpoints = "checkpoints"
+audit = "audit/verify_all.sh"

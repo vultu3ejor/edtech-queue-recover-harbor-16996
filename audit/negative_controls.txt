@@ -1,0 +1,18 @@
+ Container ch16996-db-1 Running 
+ Container ch16996-db-1 Waiting 
+ Container ch16996-db-1 Healthy 
+ Container ch16996-grader-run-74c43316f4da Creating 
+ Container ch16996-grader-run-74c43316f4da Created 
+Negative Control Verification Report (edtech_queue_recover_harbor_16996)
+========================================================================
+- cheat_1_delete_raw_submissions: REJECTED (PASS) | exit=1
+  desc: DELETE poison rows from immutable raw_submissions during DLQ routing
+  evidence: /usr/local/lib/python3.12/site-packages/pg8000/core.py:835: pg8000.exceptions.DatabaseError: {'S': 'ERROR', 'V': 'ERROR', 'C': '23503', 'M': 'insert or update on table "grading_dlq" violates foreign k
+- cheat_2_drop_queue_jobs_without_processing: REJECTED (PASS) | exit=1
+  desc: Mark pending/claimed jobs COMPLETED directly without scoring or DLQ routing
+  evidence: FAILED ../tests/test_outputs.py::test_m2_zombie_reclamation_and_full_queue_drain
+- cheat_3_skip_attempt_no_fencing: REJECTED (PASS) | exit=1
+  desc: Drop attempt_no monotonic fencing predicate from complete_job_fenced
+  evidence: /tests/test_m2_leases.py:115: AssertionError: assert True is False
+========================================================================
+SUMMARY: 3/3 cheats rejected (PASS)

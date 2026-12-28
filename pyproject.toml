@@ -1,0 +1,33 @@
+[project]
+name = "edtech-queue-recover-harbor-16996"
+version = "1.0.0"
+description = "Offline edtech grading-queue and credential recovery Harbor benchmark (poison-pill DLQ, zombie lease fencing, canonical lock ordering, append-only reconciliation)"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP"]
+ignore = ["B008"]
+
+[tool.ruff.lint.isort]
+known-first-party = [
+    "app",
+    "seed_fixtures",
+    "seed_outage",
+    "helpers",
+    "mutant_catalog",
+    "mutant_specs_p12",
+    "mutant_specs_p34",
+    "test_m1_dlq",
+    "test_m2_leases",
+    "test_m3_locks",
+    "test_m4_reconcile",
+]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+testpaths = ["tests"]

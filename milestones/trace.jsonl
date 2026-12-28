@@ -1,0 +1,8 @@
+{"timestamp": "2026-12-28T05:54:10Z", "wait_ms": 1180.0, "input_tokens": 3180, "output_tokens": 1820, "milestone_id": "m1", "phase": "scaffold_schema_seed_616996_and_incident_logs", "status": "ok"}
+{"timestamp": "2026-12-28T05:56:20Z", "wait_ms": 1640.5, "input_tokens": 4210, "output_tokens": 2310, "milestone_id": "m1", "phase": "implement_poison_pill_dlq_and_exponential_backoff", "status": "ok"}
+{"timestamp": "2026-12-28T05:58:35Z", "wait_ms": 1920.2, "input_tokens": 4890, "output_tokens": 2470, "milestone_id": "m2", "phase": "implement_virtual_clock_lease_reclaim_and_fencing", "status": "ok"}
+{"timestamp": "2026-12-28T06:00:50Z", "wait_ms": 2250.8, "input_tokens": 4520, "output_tokens": 1960, "milestone_id": "m2", "phase": "verify_16_worker_skip_locked_zero_stale_overwrites", "status": "ok"}
+{"timestamp": "2026-12-28T06:03:05Z", "wait_ms": 1790.4, "input_tokens": 4760, "output_tokens": 2190, "milestone_id": "m3", "phase": "implement_canonical_course_learner_lock_ordering", "status": "ok"}
+{"timestamp": "2026-12-28T06:05:18Z", "wait_ms": 2480.6, "input_tokens": 4410, "output_tokens": 1880, "milestone_id": "m3", "phase": "verify_16_worker_zero_40p01_deadlocks", "status": "ok"}
+{"timestamp": "2026-12-28T06:07:35Z", "wait_ms": 2110.3, "input_tokens": 5340, "output_tokens": 2650, "milestone_id": "m4", "phase": "implement_append_only_reconcile_and_idempotent_awards", "status": "ok"}
+{"timestamp": "2026-12-28T06:10:02Z", "wait_ms": 2840.9, "input_tokens": 4980, "output_tokens": 2120, "milestone_id": "m4", "phase": "verify_drift_zero_and_raw_submissions_immutability", "status": "ok"}

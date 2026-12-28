@@ -1,0 +1,19 @@
+{
+  "compare_hash": "9f97d19fcab1b889a047133d7e36981a13c957e4e01e21160f72072c8fbe3b61",
+  "courses": 12,
+  "duplicate_grades": 24,
+  "identical_across_cold_builds": true,
+  "identical_within_build": true,
+  "learners": 420,
+  "missed_awards": 95,
+  "poison_pills": 18,
+  "raw_submissions": 2400,
+  "raw_submissions_sha256": "bd8ba916b12723a7f6e750fd9387d9f1e99e1fda9e644519765231b453d35ea2",
+  "run1_sha256": "9f97d19fcab1b889a047133d7e36981a13c957e4e01e21160f72072c8fbe3b61",
+  "run2_sha256": "9f97d19fcab1b889a047133d7e36981a13c957e4e01e21160f72072c8fbe3b61",
+  "schema_version": "1.0",
+  "seed": 616996,
+  "status": "PASS",
+  "task_id": "edtech_queue_recover_harbor_16996",
+  "zombie_leases": 64
+}

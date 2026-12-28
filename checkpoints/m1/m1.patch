@@ -1,0 +1,248 @@
+diff -ruN base/environment/app/queue_worker.py m1/environment/app/queue_worker.py
+--- a/environment/app/queue_worker.py	2026-12-28 14:05:02.229594330 +0800
++++ b/environment/app/queue_worker.py	2026-12-28 14:05:02.261594613 +0800
+@@ -1,10 +1,12 @@
+ # SPDX-License-Identifier: MIT
+-"""Degraded baseline queue worker (crashes on poison payloads, lacks DLQ and backoff)."""
++"""Recovered queue worker with strict rubric/UTF-8 guard, exponential backoff, and grading_dlq."""
+ 
+ from __future__ import annotations
+ 
+ import json
++import math
+ from collections.abc import Callable
++from datetime import timedelta
+ from typing import Any
+ 
+ from app.clock import VirtualClock
+@@ -41,21 +43,74 @@
+     base: float = DEFAULT_BACKOFF_BASE_SECONDS,
+     cap: float = DEFAULT_BACKOFF_CAP_SECONDS,
+ ) -> float:
+-    """Degraded baseline: zero backoff causes tight crash loops."""
+-    _ = (attempt_no, base, cap)
+-    return 0.0
++    """Compute bounded exponential retry backoff in seconds."""
++    n = max(1, int(attempt_no))
++    delay = float(base) * (2 ** (n - 1))
++    return float(min(float(cap), delay))
++
++
++def _reject_nonfinite(token: str) -> Any:
++    raise PoisonPayloadError("INVALID_RUBRIC", f"non-finite numeric token: {token}")
++
++
++def _check_utf8_clean(value: Any) -> None:
++    if isinstance(value, str):
++        if "\x00" in value:
++            raise PoisonPayloadError("INVALID_UTF8", "NUL byte present in payload string")
++        try:
++            value.encode("utf-8", errors="strict")
++        except UnicodeEncodeError as exc:
++            raise PoisonPayloadError("INVALID_UTF8", f"invalid UTF-8: {exc.reason}") from exc
++    elif isinstance(value, list):
++        for item in value:
++            _check_utf8_clean(item)
++    elif isinstance(value, dict):
++        for key, item in value.items():
++            _check_utf8_clean(key)
++            _check_utf8_clean(item)
++
++
++def _is_finite_number(val: Any) -> bool:
++    return isinstance(val, int | float) and not isinstance(val, bool) and math.isfinite(val)
+ 
+ 
+ def validate_and_score_rubric(payload_text: str) -> float:
+-    """Degraded baseline: unguarded JSON/UTF-8/rubric parsing crashes on poison pills."""
+-    data = json.loads(payload_text)
+-    note = str(data.get("note", ""))
+-    note.encode("utf-8")
+-    items = data["items"]
+-    total = sum(
+-        float(it["weight"]) * (float(it["earned"]) / float(it["max"])) * 100.0 for it in items
+-    )
+-    return round(total, 2)
++    """Strictly validate UTF-8, JSON, and rubric bounds before computing percentage score."""
++    if not isinstance(payload_text, str) or not payload_text.strip():
++        raise PoisonPayloadError("INVALID_UTF8", "empty or non-string payload")
++    _check_utf8_clean(payload_text)
++    try:
++        data = json.loads(payload_text, parse_constant=_reject_nonfinite)
++    except PoisonPayloadError:
++        raise
++    except (json.JSONDecodeError, ValueError) as exc:
++        raise PoisonPayloadError("MALFORMED_JSON", f"json parse failure: {exc}") from exc
++
++    _check_utf8_clean(data)
++    if not isinstance(data, dict) or data.get("rubric_version") != 1:
++        raise PoisonPayloadError("INVALID_RUBRIC", "missing or unsupported rubric_version")
++    items = data.get("items")
++    if not isinstance(items, list) or not items:
++        raise PoisonPayloadError("INVALID_RUBRIC", "rubric items must be a non-empty list")
++
++    total_weight = weighted_score = 0.0
++    for idx, item in enumerate(items):
++        if not isinstance(item, dict):
++            raise PoisonPayloadError("INVALID_RUBRIC", f"item #{idx} must be an object")
++        w, earned, max_pts = item.get("weight"), item.get("earned"), item.get("max")
++        if not (_is_finite_number(w) and _is_finite_number(earned) and _is_finite_number(max_pts)):
++            raise PoisonPayloadError("INVALID_RUBRIC", f"item #{idx} has non-numeric field")
++        wf, ef, mf = float(w), float(earned), float(max_pts)
++        if wf <= 0.0 or mf <= 0.0:
++            raise PoisonPayloadError("INVALID_RUBRIC", f"item #{idx} weight/max must be positive")
++        if ef < 0.0 or ef > mf:
++            raise PoisonPayloadError("INVALID_RUBRIC", f"item #{idx} earned out of [0, max]")
++        total_weight += wf
++        weighted_score += wf * (ef / mf) * 100.0
++
++    if abs(total_weight - 1.0) > 1e-3:
++        raise PoisonPayloadError("INVALID_RUBRIC", f"rubric weights sum to {total_weight:.4f}")
++    return round(weighted_score, 2)
+ 
+ 
+ def route_to_dlq(
+@@ -66,9 +121,29 @@
+     backoff_seconds: float,
+     clock: VirtualClock,
+ ) -> bool:
+-    """Degraded baseline: dead-letter routing is unimplemented."""
+-    _ = (db, job, error_code, error_detail, backoff_seconds, clock)
+-    raise NotImplementedError("grading_dlq routing not implemented")
++    """Atomically dead-letter a fenced CLAIMED job into grading_dlq."""
++    now, detail = clock.now(), error_detail[:240]
++    with db.cursor(commit=True) as cur:
++        cur.execute(
++            "UPDATE grading_jobs SET status = 'DEAD_LETTERED', last_error = %s, "
++            "leased_by = NULL, lease_expires_at = NULL, next_attempt_at = NULL, updated_at = %s "
++            "WHERE job_id = %s AND status = 'CLAIMED' AND attempt_no = %s",
++            (f"{error_code}: {detail}"[:240], now, job["job_id"], int(job["attempt_no"])),
++        )
++        if cur.rowcount != 1:
++            return False
++        cur.execute(
++            "INSERT INTO grading_dlq (job_id, submission_id, course_id, learner_id, "
++            "error_code, error_detail, attempt_no, backoff_seconds, payload_sha256, "
++            "dead_lettered_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
++            "ON CONFLICT (job_id) DO NOTHING",
++            (
++                job["job_id"], job["submission_id"], job["course_id"], job["learner_id"],
++                error_code, detail, int(job["attempt_no"]), round(float(backoff_seconds), 2),
++                job["payload_sha256"], now,
++            ),
++        )
++    return True
+ 
+ 
+ def schedule_retry(
+@@ -79,18 +154,27 @@
+     base_backoff: float = DEFAULT_BACKOFF_BASE_SECONDS,
+     cap_backoff: float = DEFAULT_BACKOFF_CAP_SECONDS,
+ ) -> dict[str, Any]:
+-    """Degraded baseline: immediately re-queues without exponential backoff or cap."""
+-    _ = (base_backoff, cap_backoff)
++    """Schedule a retry with VirtualClock exponential backoff or dead-letter when exhausted."""
++    attempt_no, max_attempts = int(job["attempt_no"]), int(job["max_attempts"])
++    backoff = compute_backoff_seconds(attempt_no, base=base_backoff, cap=cap_backoff)
++    if attempt_no >= max_attempts:
++        route_to_dlq(db, job, "MAX_ATTEMPTS_EXCEEDED", error_detail, backoff, clock)
++        return {"status": "DEAD_LETTERED", "backoff_seconds": backoff}
++
+     now = clock.now()
++    next_at = now + timedelta(seconds=backoff)
+     with db.cursor(commit=True) as cur:
+         cur.execute(
+-            "UPDATE grading_jobs "
+-            "SET status = 'PENDING', leased_by = NULL, lease_expires_at = NULL, "
+-            "next_attempt_at = NULL, last_error = %s, updated_at = %s "
+-            "WHERE job_id = %s",
+-            (error_detail[:240], now, job["job_id"]),
++            "UPDATE grading_jobs SET status = 'RETRYING', leased_by = NULL, "
++            "lease_expires_at = NULL, next_attempt_at = %s, last_error = %s, updated_at = %s "
++            "WHERE job_id = %s AND status = 'CLAIMED' AND attempt_no = %s",
++            (next_at, error_detail[:240], now, job["job_id"], attempt_no),
+         )
+-    return {"status": "PENDING", "backoff_seconds": 0.0}
++    return {
++        "status": "RETRYING",
++        "backoff_seconds": backoff,
++        "next_attempt_at": next_at.isoformat(),
++    }
+ 
+ 
+ def _load_passing_scores(db: DatabaseClient) -> dict[str, float]:
+@@ -108,16 +192,24 @@
+     transient_error_fn: Callable[[dict[str, Any]], None] | None = None,
+     sync_rollup: bool = False,
+ ) -> dict[str, Any]:
+-    """Degraded baseline: does not isolate poison pills or backoff transient errors."""
+-    score = validate_and_score_rubric(job["payload_text"])
++    """Process one claimed job with poison-pill DLQ containment and retry backoff."""
++    try:
++        score = validate_and_score_rubric(job["payload_text"])
++    except PoisonPayloadError as exc:
++        backoff = compute_backoff_seconds(int(job["attempt_no"]))
++        if not route_to_dlq(db, job, exc.code, exc.detail, backoff, clock):
++            return {"status": "STALE_REJECTED"}
++        return {"status": "DEAD_LETTERED", "error_code": exc.code, "backoff_seconds": backoff}
++
+     if transient_error_fn is not None:
+-        transient_error_fn(job)
++        try:
++            transient_error_fn(job)
++        except TransientGradingError as exc:
++            return schedule_retry(db, job, str(exc), clock)
+ 
+     scores_map = passing_scores if passing_scores is not None else _load_passing_scores(db)
+-    passing_score = scores_map.get(job["course_id"], 70.0)
+-    passed = score >= passing_score
+-    committed = complete_job_fenced(db, job, worker_id, score, passed, clock)
+-    if not committed:
++    passed = score >= scores_map.get(job["course_id"], 70.0)
++    if not complete_job_fenced(db, job, worker_id, score, passed, clock):
+         return {"status": "STALE_REJECTED"}
+     if sync_rollup:
+         sync_gradebook_entry(db, job["course_id"], job["learner_id"], clock)
+@@ -140,10 +232,7 @@
+ 
+     for _ in range(max_rounds):
+         batch = claim_batch(
+-            db,
+-            worker_id=worker_id,
+-            batch_size=batch_size,
+-            clock=clock,
++            db, worker_id=worker_id, batch_size=batch_size, clock=clock,
+             lease_ttl_seconds=lease_ttl_seconds,
+         )
+         if not batch:
+@@ -151,12 +240,8 @@
+         touched_pairs: list[tuple[str, str]] = []
+         for job in batch:
+             res = process_job(
+-                db,
+-                job,
+-                worker_id=worker_id,
+-                clock=clock,
+-                passing_scores=passing_scores,
+-                sync_rollup=False,
++                db, job, worker_id=worker_id, clock=clock,
++                passing_scores=passing_scores, sync_rollup=False,
+             )
+             processed += 1
+             st = res["status"]
+@@ -174,12 +259,7 @@
+ 
+     status = get_queue_status(db, clock)
+     return {
+-        "reclaimed": reclaimed,
+-        "processed": processed,
+-        "completed": completed,
+-        "dead_lettered": dead_lettered,
+-        "retrying": retrying,
+-        "stale_rejected": stale_rejected,
+-        "remaining_lag": status["lag"],
+-        "dlq_rows": status["dlq_rows"],
++        "reclaimed": reclaimed, "processed": processed, "completed": completed,
++        "dead_lettered": dead_lettered, "retrying": retrying, "stale_rejected": stale_rejected,
++        "remaining_lag": status["lag"], "dlq_rows": status["dlq_rows"],
+     }

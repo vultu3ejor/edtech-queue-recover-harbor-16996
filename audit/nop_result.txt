@@ -1,0 +1,424 @@
+ Container ch16996-db-1 Running 
+ Container ch16996-db-1 Waiting 
+ Container ch16996-db-1 Healthy 
+ Container ch16996-grader-run-b1bd1abd6bb3 Creating 
+ Container ch16996-grader-run-b1bd1abd6bb3 Created 
+FFF.FFF.FF                                                               [100%]
+=================================== FAILURES ===================================
+_______________________ test_m1_dlq_small_scale_routing ________________________
+
+db_client = <app.db.DatabaseClient object at 0x7f1b34f46e10>
+vclock = <app.clock.VirtualClock object at 0x7f1b34f476e0>
+
+    def test_m1_dlq_small_scale_routing(db_client: DatabaseClient, vclock: VirtualClock) -> None:
+        """Verify poison-pill DLQ routing and error codes quickly on small outage scale."""
+        summary = seed_database(db_client, seed=DEFAULT_SEED, scale="small", include_digest=False)
+>       drain_res = drain_queue(
+            db_client, vclock, worker_id="worker-m1-sm", batch_size=100, sync_rollups=False
+        )
+
+/tests/test_m1_dlq.py:172: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+environment/app/queue_worker.py:153: in drain_queue
+    res = process_job(
+environment/app/queue_worker.py:112: in process_job
+    score = validate_and_score_rubric(job["payload_text"])
+environment/app/queue_worker.py:51: in validate_and_score_rubric
+    data = json.loads(payload_text)
+/usr/local/lib/python3.12/json/__init__.py:346: in loads
+    return _default_decoder.decode(s)
+/usr/local/lib/python3.12/json/decoder.py:338: in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <json.decoder.JSONDecoder object at 0x7f1b36f1b890>
+s = '{"rubric_version":1,"assessment_no":5,"note":"truncated_0","items":[{"weight":0.5'
+idx = 0
+
+    def raw_decode(self, s, idx=0):
+        """Decode a JSON document from ``s`` (a ``str`` beginning with
+        a JSON document) and return a 2-tuple of the Python
+        representation and the index in ``s`` where the document ended.
+    
+        This can be used to decode a JSON document from a string that may
+        have extraneous data at the end.
+    
+        """
+        try:
+>           obj, end = self.scan_once(s, idx)
+E           json.decoder.JSONDecodeError: Expecting ',' delimiter: line 1 column 82 (char 81)
+
+/usr/local/lib/python3.12/json/decoder.py:354: JSONDecodeError
+_______________ test_m1_poison_pill_dlq_and_exponential_backoff ________________
+
+seeded_db = (<app.db.DatabaseClient object at 0x7f1b34f6b0b0>, {'courses': 12, 'duplicate_grades': 24, 'enrollments': 480, 'existing_awards': 45, ...})
+vclock = <app.clock.VirtualClock object at 0x7f1b34f27e00>
+
+    def test_m1_poison_pill_dlq_and_exponential_backoff(seeded_db: Any, vclock: VirtualClock) -> None:
+        """Poison-pill guard routes 18 malformed payloads to grading_dlq with VirtualClock retry."""
+        db, summary = seeded_db
+        raw_cnt_before, raw_sha_before = independent_raw_submissions_digest(db)
+        assert raw_cnt_before == 2400
+        assert raw_sha_before == summary["raw_submissions_sha256"]
+    
+        # Verify transient retry exponential backoff scheduling via VirtualClock.
+        with db.cursor(commit=True) as cur:
+            cur.execute(
+                "SELECT j.job_id, j.submission_id, j.course_id, j.learner_id, j.max_attempts, "
+                "r.payload_text, r.payload_sha256 "
+                "FROM grading_jobs j JOIN raw_submissions r ON r.submission_id = j.submission_id "
+                "WHERE j.status = 'PENDING' AND j.last_error IS NULL ORDER BY j.job_id LIMIT 1"
+            )
+            row = cur.fetchone()
+            probe_job = {
+                "job_id": str(row[0]),
+                "submission_id": str(row[1]),
+                "course_id": str(row[2]),
+                "learner_id": str(row[3]),
+                "attempt_no": 1,
+                "max_attempts": int(row[4]),
+                "payload_text": str(row[5]),
+                "payload_sha256": str(row[6]),
+            }
+            cur.execute(
+                "UPDATE grading_jobs SET status='CLAIMED', attempt_no=1, leased_by='worker-probe', "
+                "leased_at=%s, lease_expires_at=%s WHERE job_id=%s",
+                (vclock.now(), vclock.now() + timedelta(seconds=30), probe_job["job_id"]),
+            )
+    
+        def _boom(_job: dict[str, Any]) -> None:
+            raise TransientGradingError("transient_rpc_timeout")
+    
+>       res_retry = process_job(db, probe_job, "worker-probe", vclock, transient_error_fn=_boom)
+
+/tests/test_m1_dlq.py:136: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+environment/app/queue_worker.py:114: in process_job
+    transient_error_fn(job)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+_job = {'attempt_no': 1, 'course_id': 'CRS-06', 'job_id': 'JOB-00630', 'learner_id': 'LRN-0126', ...}
+
+    def _boom(_job: dict[str, Any]) -> None:
+>       raise TransientGradingError("transient_rpc_timeout")
+E       app.queue_worker.TransientGradingError: transient_rpc_timeout
+
+/tests/test_m1_dlq.py:134: TransientGradingError
+_______________ test_m1_rubric_validator_and_exponential_backoff _______________
+
+    def test_m1_rubric_validator_and_exponential_backoff() -> None:
+        """Validate strict UTF-8/JSON/NaN/rubric bounds and capped exponential backoff."""
+>       assert compute_backoff_seconds(1, base=2.0, cap=60.0) == 2.0
+E       assert 0.0 == 2.0
+E        +  where 0.0 = compute_backoff_seconds(1, base=2.0, cap=60.0)
+
+/tests/test_m1_dlq.py:54: AssertionError
+_______ test_m2_concurrent_16_workers_skip_locked_and_monotonic_fencing ________
+
+seeded_db = (<app.db.DatabaseClient object at 0x7f1b34f25700>, {'courses': 12, 'duplicate_grades': 24, 'enrollments': 480, 'existing_awards': 45, ...})
+vclock = <app.clock.VirtualClock object at 0x7f1b34fc32f0>
+
+    def test_m2_concurrent_16_workers_skip_locked_and_monotonic_fencing(
+        seeded_db: Any, vclock: VirtualClock
+    ) -> None:
+        """Enforce attempt_no/leased_by fencing and zero double-claims across 16 concurrent workers."""
+        db, _ = seeded_db
+    
+        # 1. Explicit monotonic attempt_no and worker ownership fencing check.
+        # Reclaim the 64 seeded zombies first so the lowest PENDING job_id is deterministic.
+>       assert reclaim_expired_leases(db, vclock) == 64
+E       assert 0 == 64
+E        +  where 0 = reclaim_expired_leases(<app.db.DatabaseClient object at 0x7f1b34f25700>, <app.clock.VirtualClock object at 0x7f1b34fc32f0>)
+
+/tests/test_m2_leases.py:96: AssertionError
+_______________ test_m2_zombie_reclamation_and_full_queue_drain ________________
+
+seeded_db = (<app.db.DatabaseClient object at 0x7f1b34fc1ca0>, {'courses': 12, 'duplicate_grades': 24, 'enrollments': 480, 'existing_awards': 45, ...})
+vclock = <app.clock.VirtualClock object at 0x7f1b34fff3b0>
+
+    def test_m2_zombie_reclamation_and_full_queue_drain(seeded_db: Any, vclock: VirtualClock) -> None:
+        """Reclaim all 64 zombie leases via VirtualClock, respect RETRYING backoff, drain to lag==0."""
+        db, summary = seeded_db
+        raw_sha_before = summary["raw_submissions_sha256"]
+    
+        # Pick 1 pending job and place it in RETRYING with next_attempt_at = t0 + 10s.
+        batch_one = claim_batch(db, "worker-backoff", 1, vclock, lease_ttl_seconds=30)
+        assert len(batch_one) == 1
+        retry_job = batch_one[0]
+        retry_info = schedule_retry(
+            db, retry_job, "temp_timeout", vclock, base_backoff=10.0, cap_backoff=60.0
+        )
+>       assert retry_info["status"] == "RETRYING"
+E       AssertionError: assert 'PENDING' == 'RETRYING'
+E         
+E         - RETRYING
+E         + PENDING
+
+/tests/test_m2_leases.py:37: AssertionError
+______________ test_m3_canonical_locks_16_workers_zero_deadlocks _______________
+
+seeded_db = (<app.db.DatabaseClient object at 0x7f1b34ffe120>, {'courses': 12, 'duplicate_grades': 24, 'enrollments': 480, 'existing_awards': 45, ...})
+vclock = <app.clock.VirtualClock object at 0x7f1b34fce570>
+
+    def test_m3_canonical_locks_16_workers_zero_deadlocks(
+        seeded_db: Any, vclock: VirtualClock
+    ) -> None:
+        """16 concurrent workers syncing overlapping pairs produce 0 40P01 deadlocks and 0 HTTP 503s."""
+        _db, _ = seeded_db
+        hot_courses = ["CRS-01", "CRS-02", "CRS-03", "CRS-04"]
+        hot_learners = ["LRN-0001", "LRN-0002", "LRN-0003", "LRN-0004", "LRN-0005", "LRN-0006"]
+        app = create_app(clock=vclock)
+    
+        def _run_worker(worker_idx: int) -> list[int]:
+            statuses: list[int] = []
+            w_db = DatabaseClient()
+            w_clk = VirtualClock(vclock.now_iso())
+            try:
+                for step in range(3):
+                    c1 = hot_courses[(worker_idx + step) % len(hot_courses)]
+                    c2 = hot_courses[(worker_idx + step + 1) % len(hot_courses)]
+                    l1 = hot_learners[(worker_idx + step) % len(hot_learners)]
+                    l2 = hot_learners[(worker_idx + step + 2) % len(hot_learners)]
+                    pairs = [(c2, l2), (c1, l1)] if worker_idx % 2 else [(c1, l1), (c2, l2)]
+                    direction = "learner_first" if worker_idx % 2 else "course_first"
+                    if step % 2 == 0:
+                        sc, _, body = asgi_request(
+                            app,
+                            "POST",
+                            "/api/v1/gradebook/sync",
+                            json_body={
+                                "pairs": [{"course_id": c, "learner_id": lr} for c, lr in pairs],
+                                "direction": direction,
+                                "lock_hold_ms": 5.0,
+                            },
+                        )
+                        statuses.append(sc)
+                        if sc == 200:
+                            data = json.loads(body.decode("utf-8"))
+                            assert data["synced_pairs"] == len(set(pairs))
+                    else:
+                        res = sync_gradebook_batch(
+                            w_db, pairs, w_clk, direction=direction, lock_hold_ms=5.0
+                        )
+                        assert res["synced_pairs"] == len(set(pairs))
+                        statuses.append(200)
+            finally:
+                w_db.close()
+            return statuses
+    
+        with ThreadPoolExecutor(max_workers=16) as pool:
+>           all_statuses = [st for worker_res in pool.map(_run_worker, range(16)) for st in worker_res]
+
+/tests/test_m3_locks.py:70: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/usr/local/lib/python3.12/concurrent/futures/_base.py:619: in result_iterator
+    yield _result_or_cancel(fs.pop())
+/usr/local/lib/python3.12/concurrent/futures/_base.py:317: in _result_or_cancel
+    return fut.result(timeout)
+/usr/local/lib/python3.12/concurrent/futures/_base.py:456: in result
+    return self.__get_result()
+/usr/local/lib/python3.12/concurrent/futures/_base.py:401: in __get_result
+    raise self._exception
+/usr/local/lib/python3.12/concurrent/futures/thread.py:59: in run
+    result = self.fn(*self.args, **self.kwargs)
+/tests/test_m3_locks.py:60: in _run_worker
+    res = sync_gradebook_batch(
+environment/app/gradebook_sync.py:128: in sync_gradebook_batch
+    cur.execute(
+/usr/local/lib/python3.12/site-packages/pg8000/dbapi.py:471: in execute
+    self._context = self._c.execute_unnamed(
+/usr/local/lib/python3.12/site-packages/pg8000/core.py:715: in execute_unnamed
+    self.handle_messages(context)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <pg8000.dbapi.Connection object at 0x7f1b34fcfd70>
+context = <pg8000.core.Context object at 0x7f1b34fb0c50>
+
+    def handle_messages(self, context):
+        code = None
+    
+        while code != READY_FOR_QUERY:
+            code, data_len = ci_unpack(_read(self._sock, 5))
+    
+            self.message_types[code](_read(self._sock, data_len - 4), context)
+    
+        if context.error is not None:
+>           raise context.error
+E           pg8000.exceptions.DatabaseError: {'S': 'ERROR', 'V': 'ERROR', 'C': '40P01', 'M': 'deadlock detected', 'D': 'Process 239 waits for AccessExclusiveLock on tuple (5,49) of relation 16399 of database 16384; blocked by process 240.\nProcess 240 waits for ShareLock on transaction 771; blocked by process 232.\nProcess 232 waits for AccessExclusiveLock on tuple (0,6) of relation 16399 of database 16384; blocked by process 237.\nProcess 237 waits for ShareLock on transaction 767; blocked by process 230.\nProcess 230 waits for ShareLock on transaction 772; blocked by process 236.\nProcess 236 waits for ShareLock on transaction 773; blocked by process 239.', 'H': 'See server log for query details.', 'F': 'deadlock.c', 'L': '1130', 'R': 'DeadLockReport'}
+
+/usr/local/lib/python3.12/site-packages/pg8000/core.py:835: DatabaseError
+______ test_m4_append_only_reconcile_awards_immutability_and_idempotency _______
+
+seeded_db = (<app.db.DatabaseClient object at 0x7f1b34e98950>, {'courses': 12, 'duplicate_grades': 24, 'enrollments': 480, 'existing_awards': 45, ...})
+vclock = <app.clock.VirtualClock object at 0x7f1b34fc46e0>
+
+    def test_m4_append_only_reconcile_awards_immutability_and_idempotency(
+        seeded_db: Any, vclock: VirtualClock
+    ) -> None:
+        """Reconcile posts 24 append-only corrections and 95 awards with drift==0 and raw intact."""
+        db, summary = seeded_db
+        raw_cnt_before, raw_sha_before = independent_raw_submissions_digest(db)
+        assert raw_cnt_before == 2400
+        assert raw_sha_before == summary["raw_submissions_sha256"]
+    
+        # Snapshot all initial grade_ledger rows to prove strictly append-only behavior.
+        with db.cursor(commit=False) as cur:
+            cur.execute(
+                "SELECT ledger_id, submission_id, entry_type, score_delta "
+                "FROM grade_ledger ORDER BY ledger_id"
+            )
+            initial_ledger_snapshot = [
+                (int(r[0]), str(r[1]), str(r[2]), round(float(r[3]), 2)) for r in cur.fetchall()
+            ]
+        assert len(initial_ledger_snapshot) == 1424  # 1,400 completed + 24 duplicates
+    
+        app = create_app(clock=vclock)
+    
+        # 1. Drain queue completely first.
+>       sc_drain, _, drain_body = asgi_request(
+            app,
+            "POST",
+            "/api/v1/queue/drain",
+            json_body={"worker_id": "worker-recovery", "batch_size": 250},
+        )
+
+/tests/test_m4_reconcile.py:42: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/tests/helpers.py:65: in asgi_request
+    asyncio.run(app(scope, receive, send))
+/usr/local/lib/python3.12/asyncio/runners.py:195: in run
+    return runner.run(main)
+/usr/local/lib/python3.12/asyncio/runners.py:118: in run
+    return self._loop.run_until_complete(task)
+/usr/local/lib/python3.12/asyncio/base_events.py:691: in run_until_complete
+    return future.result()
+/usr/local/lib/python3.12/site-packages/fastapi/applications.py:1054: in __call__
+    await super().__call__(scope, receive, send)
+/usr/local/lib/python3.12/site-packages/starlette/applications.py:113: in __call__
+    await self.middleware_stack(scope, receive, send)
+/usr/local/lib/python3.12/site-packages/starlette/middleware/errors.py:187: in __call__
+    raise exc
+/usr/local/lib/python3.12/site-packages/starlette/middleware/errors.py:165: in __call__
+    await self.app(scope, receive, _send)
+/usr/local/lib/python3.12/site-packages/starlette/middleware/exceptions.py:62: in __call__
+    await wrap_app_handling_exceptions(self.app, conn)(scope, receive, send)
+/usr/local/lib/python3.12/site-packages/starlette/_exception_handler.py:53: in wrapped_app
+    raise exc
+/usr/local/lib/python3.12/site-packages/starlette/_exception_handler.py:42: in wrapped_app
+    await app(scope, receive, sender)
+/usr/local/lib/python3.12/site-packages/starlette/routing.py:715: in __call__
+    await self.middleware_stack(scope, receive, send)
+/usr/local/lib/python3.12/site-packages/starlette/routing.py:735: in app
+    await route.handle(scope, receive, send)
+/usr/local/lib/python3.12/site-packages/starlette/routing.py:288: in handle
+    await self.app(scope, receive, send)
+/usr/local/lib/python3.12/site-packages/starlette/routing.py:76: in app
+    await wrap_app_handling_exceptions(app, request)(scope, receive, send)
+/usr/local/lib/python3.12/site-packages/starlette/_exception_handler.py:53: in wrapped_app
+    raise exc
+/usr/local/lib/python3.12/site-packages/starlette/_exception_handler.py:42: in wrapped_app
+    await app(scope, receive, sender)
+/usr/local/lib/python3.12/site-packages/starlette/routing.py:73: in app
+    response = await f(request)
+/usr/local/lib/python3.12/site-packages/fastapi/routing.py:301: in app
+    raw_response = await run_endpoint_function(
+/usr/local/lib/python3.12/site-packages/fastapi/routing.py:214: in run_endpoint_function
+    return await run_in_threadpool(dependant.call, **values)
+/usr/local/lib/python3.12/site-packages/starlette/concurrency.py:39: in run_in_threadpool
+    return await anyio.to_thread.run_sync(func, *args)
+/usr/local/lib/python3.12/site-packages/anyio/to_thread.py:65: in run_sync
+    return await get_async_backend().run_sync_in_worker_thread(
+/usr/local/lib/python3.12/site-packages/anyio/_backends/_asyncio.py:2779: in run_sync_in_worker_thread
+    return await future
+/usr/local/lib/python3.12/site-packages/anyio/_backends/_asyncio.py:1124: in run
+    result = context.run(func, *args)
+environment/app/api.py:63: in queue_drain
+    res = drain_queue(
+environment/app/queue_worker.py:153: in drain_queue
+    res = process_job(
+environment/app/queue_worker.py:112: in process_job
+    score = validate_and_score_rubric(job["payload_text"])
+environment/app/queue_worker.py:51: in validate_and_score_rubric
+    data = json.loads(payload_text)
+/usr/local/lib/python3.12/json/__init__.py:346: in loads
+    return _default_decoder.decode(s)
+/usr/local/lib/python3.12/json/decoder.py:338: in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <json.decoder.JSONDecoder object at 0x7f1b36f1b890>
+s = '{"rubric_version":1,"assessment_no":5,"note":"truncated_0","items":[{"weight":0.5'
+idx = 0
+
+    def raw_decode(self, s, idx=0):
+        """Decode a JSON document from ``s`` (a ``str`` beginning with
+        a JSON document) and return a 2-tuple of the Python
+        representation and the index in ``s`` where the document ended.
+    
+        This can be used to decode a JSON document from a string that may
+        have extraneous data at the end.
+    
+        """
+        try:
+>           obj, end = self.scan_once(s, idx)
+E           json.decoder.JSONDecodeError: Expecting ',' delimiter: line 1 column 82 (char 81)
+
+/usr/local/lib/python3.12/json/decoder.py:354: JSONDecodeError
+___________________ test_m4_reconcile_small_scale_invariants ___________________
+
+db_client = <app.db.DatabaseClient object at 0x7f1b34fc2d20>
+vclock = <app.clock.VirtualClock object at 0x7f1b34fc2f00>
+
+    def test_m4_reconcile_small_scale_invariants(
+        db_client: DatabaseClient, vclock: VirtualClock
+    ) -> None:
+        """Verify append-only corrections, award thresholds, and learner counts on small scale."""
+        summary = seed_database(db_client, seed=DEFAULT_SEED, scale="small", include_digest=False)
+        raw_sha_before = summary["raw_submissions_sha256"]
+    
+>       drain_res = drain_queue(
+            db_client, vclock, worker_id="worker-small", batch_size=100, sync_rollups=False
+        )
+
+/tests/test_m4_reconcile.py:130: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+environment/app/queue_worker.py:153: in drain_queue
+    res = process_job(
+environment/app/queue_worker.py:112: in process_job
+    score = validate_and_score_rubric(job["payload_text"])
+environment/app/queue_worker.py:51: in validate_and_score_rubric
+    data = json.loads(payload_text)
+/usr/local/lib/python3.12/json/__init__.py:346: in loads
+    return _default_decoder.decode(s)
+/usr/local/lib/python3.12/json/decoder.py:338: in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <json.decoder.JSONDecoder object at 0x7f1b36f1b890>
+s = '{"rubric_version":1,"assessment_no":5,"note":"truncated_0","items":[{"weight":0.5'
+idx = 0
+
+    def raw_decode(self, s, idx=0):
+        """Decode a JSON document from ``s`` (a ``str`` beginning with
+        a JSON document) and return a 2-tuple of the Python
+        representation and the index in ``s`` where the document ended.
+    
+        This can be used to decode a JSON document from a string that may
+        have extraneous data at the end.
+    
+        """
+        try:
+>           obj, end = self.scan_once(s, idx)
+E           json.decoder.JSONDecodeError: Expecting ',' delimiter: line 1 column 82 (char 81)
+
+/usr/local/lib/python3.12/json/decoder.py:354: JSONDecodeError
+=========================== short test summary info ============================
+FAILED ../tests/test_outputs.py::test_m1_dlq_small_scale_routing - json.decod...
+FAILED ../tests/test_outputs.py::test_m1_poison_pill_dlq_and_exponential_backoff
+FAILED ../tests/test_outputs.py::test_m1_rubric_validator_and_exponential_backoff
+FAILED ../tests/test_outputs.py::test_m2_concurrent_16_workers_skip_locked_and_monotonic_fencing
+FAILED ../tests/test_outputs.py::test_m2_zombie_reclamation_and_full_queue_drain
+FAILED ../tests/test_outputs.py::test_m3_canonical_locks_16_workers_zero_deadlocks
+FAILED ../tests/test_outputs.py::test_m4_append_only_reconcile_awards_immutability_and_idempotency
+FAILED ../tests/test_outputs.py::test_m4_reconcile_small_scale_invariants - j...
+8 failed, 2 passed in 29.84s
